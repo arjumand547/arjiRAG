@@ -1,0 +1,3 @@
+{"question":"How long is the return period?","expected":"30 calendar days from delivery","answerable":true,"source":"fixtures/handbook.txt"}
+{"question":"What should customers include when contacting support?","expected":"the order number","answerable":true,"source":"fixtures/handbook.txt"}
+{"question":"Does the company offer free international shipping?","expected":null,"answerable":false,"source":"fixtures/handbook.txt"}

@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from starlette.datastructures import Headers, UploadFile
 
 from app import api, security
+from app.storage import StorageOperationError
 from app.vectors import CloudInferenceUnavailable
 from tests.helpers import MemoryDatabase
 
@@ -84,6 +85,18 @@ def test_add_content_stores_private_original_and_preserves_response_shape(monkey
     assert row["id"] in vectors
 
 
+def test_unreadable_file_returns_422_without_exposing_parser_error(monkeypatch):
+    user_id, kb_id, db, objects, vectors = setup_api_storage(monkeypatch)
+
+    with pytest.raises(HTTPException) as error:
+        api.add_content(user_id, {"id": kb_id}, "broken.pdf", b"not a pdf", "file")
+
+    assert error.value.status_code == 422
+    assert error.value.detail == "Could not read this document. Check that the file is valid and contains readable text."
+    assert not db.tables["documents"]
+    assert not objects and not vectors
+
+
 def test_upload_route_passes_spooled_file_without_reading_it_all(monkeypatch):
     user_id, kb_id, _db, objects, vectors = setup_api_storage(monkeypatch)
     monkeypatch.setattr(api, "user_kb", lambda _user_id: {"id": kb_id})
@@ -110,6 +123,25 @@ def test_failed_initial_upload_cleans_new_object_and_vectors(monkeypatch):
     assert vectors == {}
     assert db.tables["documents"][0]["status"] == "failed"
     assert db.tables["documents"][0]["storage_path"] is None
+
+
+def test_failed_supabase_upload_marks_document_failed_and_cleans_new_object(monkeypatch, caplog):
+    user_id, kb_id, db, objects, vectors = setup_api_storage(monkeypatch)
+
+    def fail_upload(*_args):
+        raise StorageOperationError("Supabase Storage could not save the document.")
+
+    monkeypatch.setattr(api, "upload_original", fail_upload)
+    with pytest.raises(HTTPException) as error:
+        api.add_content(user_id, {"id": kb_id}, "guide.txt", b"A useful fact.", "file")
+
+    row = db.tables["documents"][0]
+    assert error.value.status_code == 502
+    assert error.value.detail == "Document processing failed. Please retry the upload."
+    assert "stage=Supabase upload" in caplog.text
+    assert row["status"] == "failed"
+    assert row["storage_path"] is None
+    assert objects == {} and vectors == {}
 
 
 @pytest.mark.parametrize("failure_stage", ["extraction", "Supabase upload", "Qdrant indexing", "database update"])

@@ -144,6 +144,8 @@ def add_content(uid: str, kb: dict, filename: str, raw: bytes | io.BufferedIOBas
             close = getattr(stream, "close", None)
             if close:
                 close()
+        if stage == "extraction" and isinstance(exc, HTTPException) and exc.status_code == 422:
+            raise HTTPException(422, "Could not read this document. Check that the file is valid and contains readable text.") from None
         if doc is not None:
             try:
                 delete_document(doc_id, uid)

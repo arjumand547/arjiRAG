@@ -1,3 +1,6 @@
+import io
+import logging
+import tempfile
 from io import BytesIO
 from types import SimpleNamespace
 from uuid import uuid4
@@ -16,7 +19,11 @@ class FakeBucket:
         self.removals = []
 
     def upload(self, path, file, file_options):
+        # Match the stream forms recognized by storage3 2.x's upload method.
+        assert isinstance(file, (bytes, io.BufferedReader, io.FileIO))
         self.uploads.append((path, file_options))
+        if hasattr(self, "upload_error"):
+            raise self.upload_error
         self.objects[path] = file.read()
 
     def download(self, path):
@@ -64,6 +71,43 @@ def test_storage_upload_download_and_delete_require_registered_owner(monkeypatch
     storage.remove_original(user_id, kb_id, doc_id, path)
     assert path not in bucket.objects
     assert bucket.removals == [path]
+
+
+def test_storage_upload_adapts_fastapi_spooled_file_without_closing_it(monkeypatch):
+    user_id, kb_id, doc_id, path, bucket = setup_storage(monkeypatch)
+    source = tempfile.SpooledTemporaryFile(max_size=8)
+    source.write(b"a streamed upload body")
+    source.seek(0)
+
+    storage.upload_original(user_id, kb_id, doc_id, path, source, "text/plain")
+
+    assert bucket.objects[path] == b"a streamed upload body"
+    assert not source.closed
+    source.close()
+
+
+def test_storage_upload_failure_logs_safe_provider_status_and_code(monkeypatch, caplog):
+    user_id, kb_id, doc_id, path, bucket = setup_storage(monkeypatch)
+    secret_canary = "secret-upload-canary"
+    content_canary = "private-body-canary"
+
+    class ProviderUploadError(Exception):
+        status = 403
+        code = "Unauthorized"
+
+    bucket.upload_error = ProviderUploadError(f"{secret_canary} {content_canary}")
+    caplog.set_level(logging.ERROR, logger=storage.__name__)
+
+    with pytest.raises(storage.StorageOperationError) as error:
+        storage.upload_original(user_id, kb_id, doc_id, path, BytesIO(content_canary.encode()), "text/plain")
+
+    assert "operation=upload" in caplog.text
+    assert "http_status=403" in caplog.text
+    assert "provider_code=Unauthorized" in caplog.text
+    assert "ProviderUploadError" in caplog.text
+    assert secret_canary not in caplog.text and content_canary not in caplog.text
+    assert secret_canary not in str(error.value) and content_canary not in str(error.value)
+    assert not bucket.objects
 
 
 def test_storage_blocks_cross_tenant_and_path_traversal(monkeypatch):

@@ -34,15 +34,15 @@ create policy "arjirag owner can read originals"
 on storage.objects for select to authenticated
 using (
   bucket_id = 'arjirag-documents'
-  and split_part(name, '/', 1) = auth.uid()::text
-  and array_length(string_to_array(name, '/'), 1) = 3
+  and split_part(objects.name, '/', 1) = auth.uid()::text
+  and array_length(string_to_array(objects.name, '/'), 1) = 3
   and exists (
     select 1
     from public.documents d
     join public.knowledge_bases kb on kb.id = d.knowledge_base_id
-    where d.storage_path = name
-      and d.id::text = split_part(name, '/', 3)
-      and d.knowledge_base_id::text = split_part(name, '/', 2)
+    where d.storage_path = objects.name
+      and d.id::text = split_part(objects.name, '/', 3)
+      and d.knowledge_base_id::text = split_part(objects.name, '/', 2)
       and d.user_id = auth.uid()
       and kb.user_id = auth.uid()
   )
@@ -53,15 +53,15 @@ create policy "arjirag owner can upload originals"
 on storage.objects for insert to authenticated
 with check (
   bucket_id = 'arjirag-documents'
-  and split_part(name, '/', 1) = auth.uid()::text
-  and array_length(string_to_array(name, '/'), 1) = 3
+  and split_part(objects.name, '/', 1) = auth.uid()::text
+  and array_length(string_to_array(objects.name, '/'), 1) = 3
   and exists (
     select 1
     from public.documents d
     join public.knowledge_bases kb on kb.id = d.knowledge_base_id
-    where d.storage_path = name
-      and d.id::text = split_part(name, '/', 3)
-      and d.knowledge_base_id::text = split_part(name, '/', 2)
+    where d.storage_path = objects.name
+      and d.id::text = split_part(objects.name, '/', 3)
+      and d.knowledge_base_id::text = split_part(objects.name, '/', 2)
       and d.user_id = auth.uid()
       and kb.user_id = auth.uid()
   )
@@ -72,30 +72,30 @@ create policy "arjirag owner can update originals"
 on storage.objects for update to authenticated
 using (
   bucket_id = 'arjirag-documents'
-  and split_part(name, '/', 1) = auth.uid()::text
-  and array_length(string_to_array(name, '/'), 1) = 3
+  and split_part(objects.name, '/', 1) = auth.uid()::text
+  and array_length(string_to_array(objects.name, '/'), 1) = 3
   and exists (
     select 1
     from public.documents d
     join public.knowledge_bases kb on kb.id = d.knowledge_base_id
-    where d.storage_path = name
-      and d.id::text = split_part(name, '/', 3)
-      and d.knowledge_base_id::text = split_part(name, '/', 2)
+    where d.storage_path = objects.name
+      and d.id::text = split_part(objects.name, '/', 3)
+      and d.knowledge_base_id::text = split_part(objects.name, '/', 2)
       and d.user_id = auth.uid()
       and kb.user_id = auth.uid()
   )
 )
 with check (
   bucket_id = 'arjirag-documents'
-  and split_part(name, '/', 1) = auth.uid()::text
-  and array_length(string_to_array(name, '/'), 1) = 3
+  and split_part(objects.name, '/', 1) = auth.uid()::text
+  and array_length(string_to_array(objects.name, '/'), 1) = 3
   and exists (
     select 1
     from public.documents d
     join public.knowledge_bases kb on kb.id = d.knowledge_base_id
-    where d.storage_path = name
-      and d.id::text = split_part(name, '/', 3)
-      and d.knowledge_base_id::text = split_part(name, '/', 2)
+    where d.storage_path = objects.name
+      and d.id::text = split_part(objects.name, '/', 3)
+      and d.knowledge_base_id::text = split_part(objects.name, '/', 2)
       and d.user_id = auth.uid()
       and kb.user_id = auth.uid()
   )
@@ -106,15 +106,15 @@ create policy "arjirag owner can delete originals"
 on storage.objects for delete to authenticated
 using (
   bucket_id = 'arjirag-documents'
-  and split_part(name, '/', 1) = auth.uid()::text
-  and array_length(string_to_array(name, '/'), 1) = 3
+  and split_part(objects.name, '/', 1) = auth.uid()::text
+  and array_length(string_to_array(objects.name, '/'), 1) = 3
   and exists (
     select 1
     from public.documents d
     join public.knowledge_bases kb on kb.id = d.knowledge_base_id
-    where d.storage_path = name
-      and d.id::text = split_part(name, '/', 3)
-      and d.knowledge_base_id::text = split_part(name, '/', 2)
+    where d.storage_path = objects.name
+      and d.id::text = split_part(objects.name, '/', 3)
+      and d.knowledge_base_id::text = split_part(objects.name, '/', 2)
       and d.user_id = auth.uid()
       and kb.user_id = auth.uid()
   )

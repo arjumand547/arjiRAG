@@ -20,6 +20,10 @@ router = APIRouter(prefix="/api")
 logger = logging.getLogger(__name__)
 
 
+class _NoReadableTextError(Exception):
+    pass
+
+
 def user_kb(uid: str) -> dict:
     client = admin_client()
     res = client.table("knowledge_bases").select("*").eq("user_id", uid).limit(1).execute()
@@ -97,13 +101,13 @@ def add_content(uid: str, kb: dict, filename: str, raw: bytes | io.BufferedIOBas
         delete_document(previous["id"], uid)
         remove_original(uid, kb["id"], previous["id"], previous.get("storage_path"))
         db.table("documents").delete().eq("id", previous["id"]).eq("user_id", uid).execute()
-    pages = iter_extract_pages(filename, raw) if source_type == "file" else iter([{"page_number": None, "text": raw.decode("utf-8")}])
-    chunks = iter_chunks(pages, cfg.chunk_size, cfg.chunk_overlap)
-    try:
-        first_chunk = next(chunks)
-    except StopIteration:
-        raise HTTPException(422, "No readable text was found.") from None
     doc_id = str(uuid.uuid4())
+    pages = None
+    chunks = None
+    doc = None
+    storage_attempted = False
+    storage_cleaned = False
+    stage = "extraction"
 
     def records():
         from itertools import chain
@@ -111,38 +115,63 @@ def add_content(uid: str, kb: dict, filename: str, raw: bytes | io.BufferedIOBas
             yield ({"user_id": uid, "knowledge_base_id": kb["id"], "document_id": doc_id, "filename": filename, "page_number": chunk["page_number"], "chunk_index": chunk["chunk_index"]}, chunk["text"])
 
     object_path = document_object_path(uid, kb["id"], doc_id)
-    doc = db.table("documents").insert({"id": doc_id, "user_id": uid, "knowledge_base_id": kb["id"], "name": filename, "size_bytes": size_bytes, "content_hash": digest, "status": "processing", "source_type": source_type, "storage_path": object_path}).execute().data[0]
-    storage_attempted = False
-    storage_cleaned = False
     try:
+        pages = iter_extract_pages(filename, raw) if source_type == "file" else iter([{"page_number": None, "text": raw.decode("utf-8")}])
+        chunks = iter_chunks(pages, cfg.chunk_size, cfg.chunk_overlap)
+        try:
+            first_chunk = next(chunks)
+        except StopIteration:
+            raise _NoReadableTextError() from None
+
+        stage = "database update"
+        doc = db.table("documents").insert({"id": doc_id, "user_id": uid, "knowledge_base_id": kb["id"], "name": filename, "size_bytes": size_bytes, "content_hash": digest, "status": "processing", "source_type": source_type, "storage_path": object_path}).execute().data[0]
         content_type = {".pdf": "application/pdf", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".txt": "text/plain"}.get(Path(filename).suffix.lower(), "text/plain")
         source = raw if hasattr(raw, "read") else io.BytesIO(raw)
+        stage = "Supabase upload"
         storage_attempted = True
         upload_original(uid, kb["id"], doc_id, object_path, source, content_type)
+        stage = "Qdrant indexing"
         chunk_count = upsert_chunk_records(records())
+        stage = "database update"
         db.table("documents").update({"status": "ready", "chunk_count": chunk_count, "error_message": None}).eq("id", doc_id).eq("user_id", uid).execute()
         return {key: value for key, value in doc.items() if key != "storage_path"} | {"status": "ready", "chunk_count": chunk_count}
+    except _NoReadableTextError:
+        raise HTTPException(422, "No readable text was found.") from None
     except Exception as exc:
         for stream in (pages, chunks):
+            if stream is None:
+                continue
             close = getattr(stream, "close", None)
             if close:
                 close()
-        try:
-            delete_document(doc_id, uid)
-        except Exception:
-            pass
-        if storage_attempted:
+        if doc is not None:
             try:
-                remove_original(uid, kb["id"], doc_id, object_path)
-                storage_cleaned = True
+                delete_document(doc_id, uid)
             except Exception:
-                # Keep the registered path so a later retry/delete can clean a
-                # possibly completed remote upload after a network timeout.
                 pass
-        try:
-            db.table("documents").update({"status": "failed", "error_message": "Document processing failed.", "storage_path": None if storage_cleaned else object_path if storage_attempted else None}).eq("id", doc_id).eq("user_id", uid).execute()
-        except Exception:
-            pass
+            if storage_attempted:
+                try:
+                    remove_original(uid, kb["id"], doc_id, object_path)
+                    storage_cleaned = True
+                except Exception:
+                    # Keep the registered path so a later retry/delete can clean a
+                    # possibly completed remote upload after a network timeout.
+                    pass
+            try:
+                db.table("documents").update({"status": "failed", "error_message": "Document processing failed.", "storage_path": None if storage_cleaned else object_path if storage_attempted else None}).eq("id", doc_id).eq("user_id", uid).execute()
+            except Exception:
+                pass
+        # Keep provider exception messages out of logs: they may include URLs,
+        # request headers, or other credential-bearing details. The traceback
+        # still identifies the failing code path, while the replacement value
+        # contains only the exception class.
+        safe_exc = RuntimeError(f"{type(exc).__name__} (details suppressed)")
+        logger.exception(
+            "Document processing failed stage=%s document_id=%s",
+            stage,
+            doc_id,
+            exc_info=(type(safe_exc), safe_exc, exc.__traceback__),
+        )
         if isinstance(exc, (CloudInferenceUnavailable, CollectionConfigurationError)):
             raise HTTPException(502, str(exc)) from None
         raise HTTPException(502, "Document processing failed. Please retry the upload.") from None

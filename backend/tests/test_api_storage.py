@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from io import BytesIO
 from types import SimpleNamespace
 from uuid import uuid4
@@ -109,6 +110,61 @@ def test_failed_initial_upload_cleans_new_object_and_vectors(monkeypatch):
     assert vectors == {}
     assert db.tables["documents"][0]["status"] == "failed"
     assert db.tables["documents"][0]["storage_path"] is None
+
+
+@pytest.mark.parametrize("failure_stage", ["extraction", "Supabase upload", "Qdrant indexing", "database update"])
+def test_processing_failures_log_stage_and_document_id_without_sensitive_details(monkeypatch, caplog, failure_stage):
+    user_id, kb_id, db, _objects, _vectors = setup_api_storage(monkeypatch)
+    secret_canary = "secret-canary-do-not-log"
+    document_canary = "private-document-body-do-not-log"
+
+    if failure_stage == "extraction":
+        def fail_extract(*_args):
+            raise RuntimeError(f"provider failure {secret_canary} {document_canary}")
+        monkeypatch.setattr(api, "iter_extract_pages", fail_extract)
+    elif failure_stage == "Supabase upload":
+        def fail_upload(*_args):
+            raise RuntimeError(f"provider failure {secret_canary} {document_canary}")
+        monkeypatch.setattr(api, "upload_original", fail_upload)
+    elif failure_stage == "Qdrant indexing":
+        def fail_index(_records):
+            raise RuntimeError(f"provider failure {secret_canary} {document_canary}")
+        monkeypatch.setattr(api, "upsert_chunk_records", fail_index)
+    else:
+        original_table = db.table
+
+        class FailReadyUpdate:
+            def __init__(self, query):
+                self.query = query
+
+            def update(self, values):
+                self.query.update(values)
+                return self
+
+            def eq(self, column, value):
+                self.query.eq(column, value)
+                return self
+
+            def __getattr__(self, name):
+                return getattr(self.query, name)
+
+            def execute(self):
+                if self.query.action == "update" and self.query.values.get("status") == "ready":
+                    raise RuntimeError(f"provider failure {secret_canary} {document_canary}")
+                return self.query.execute()
+
+        monkeypatch.setattr(db, "table", lambda name: FailReadyUpdate(original_table(name)))
+
+    caplog.set_level(logging.ERROR, logger=api.__name__)
+    with pytest.raises(HTTPException) as error:
+        api.add_content(user_id, {"id": kb_id}, "guide.txt", document_canary.encode(), "file")
+
+    assert error.value.status_code == 502
+    assert error.value.detail == "Document processing failed. Please retry the upload."
+    assert failure_stage in caplog.text
+    assert "document_id=" in caplog.text
+    assert secret_canary not in caplog.text and document_canary not in caplog.text
+    assert secret_canary not in error.value.detail and document_canary not in error.value.detail
 
 
 def test_retry_downloads_private_original_and_is_idempotent(monkeypatch):

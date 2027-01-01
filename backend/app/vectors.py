@@ -1,96 +1,207 @@
 from functools import lru_cache
+from typing import Iterable
 from uuid import uuid4
+
+from fastapi import HTTPException
 from qdrant_client import QdrantClient, models
-from sentence_transformers import SentenceTransformer
+
 from .config import get_settings
 
-
-@lru_cache
-def embedder() -> SentenceTransformer:
-    return SentenceTransformer(get_settings().embedding_model)
+EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+EMBEDDING_DIMENSIONS = 384
 
 
-def embed(texts: list[str]) -> list[list[float]]:
-    return embedder().encode(texts, batch_size=64, show_progress_bar=False, normalize_embeddings=True).tolist()
+class CloudInferenceUnavailable(RuntimeError):
+    """Safe, actionable message for unavailable Qdrant Cloud inference."""
+
+
+class CollectionConfigurationError(RuntimeError):
+    """An existing collection cannot be used without an explicit migration."""
+
+
+class QdrantOperationError(RuntimeError):
+    """A safe message for a failed non-inference Qdrant operation."""
+
+
+def _inference_error(exc: Exception) -> CloudInferenceUnavailable:
+    status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
+    if status in (401, 403):
+        message = (
+            "Qdrant Cloud rejected the inference request. Check QDRANT_API_KEY, "
+            "enable Cloud Inference for this cluster, and confirm the model is available."
+        )
+    else:
+        message = (
+            "Qdrant Cloud Inference is unavailable for the configured cluster or model. "
+            "Enable Cloud Inference in the Qdrant Cloud console and verify that "
+            "sentence-transformers/all-MiniLM-L6-v2 is enabled for the cluster."
+        )
+    return CloudInferenceUnavailable(message)
+
+
+def _new_client(timeout: int) -> QdrantClient:
+    cfg = get_settings()
+    if not cfg.qdrant_url or cfg.qdrant_url.lower() == "local":
+        raise RuntimeError("Set QDRANT_URL to the HTTPS endpoint of a Qdrant Cloud cluster.")
+    if not cfg.qdrant_url.startswith("https://"):
+        raise RuntimeError("QDRANT_URL must be the HTTPS endpoint of a Qdrant Cloud cluster.")
+    if not cfg.qdrant_api_key:
+        raise RuntimeError("Set QDRANT_API_KEY to the database API key for the Qdrant Cloud cluster.")
+    return QdrantClient(
+        url=cfg.qdrant_url,
+        api_key=cfg.qdrant_api_key,
+        cloud_inference=True,
+        timeout=timeout,
+    )
 
 
 @lru_cache
 def client() -> QdrantClient:
-    cfg = get_settings()
-    if cfg.qdrant_url.lower() == "local":
-        return QdrantClient(path=cfg.qdrant_local_path)
-    # Cloud writes can take longer for the first upload while vectors and indexes
-    # are warming. Keep the request alive long enough for Qdrant to finish it.
-    return QdrantClient(url=cfg.qdrant_url, api_key=cfg.qdrant_api_key or None, timeout=90)
+    return _new_client(timeout=15)
+
+
+def health_client() -> QdrantClient:
+    """Create a short-timeout client for the one-request deep health probe."""
+    return _new_client(timeout=3)
 
 
 @lru_cache(maxsize=1)
 def ensure_collection() -> None:
+    """Create a missing compatible collection; never mutate an existing vector config."""
     cfg = get_settings()
-    q = client()
-    model = embedder()
-    dimension_method = getattr(model, "get_embedding_dimension", None) or model.get_sentence_embedding_dimension
-    dimension = dimension_method()
-    if not dimension:
-        dimension = len(embed(["dimension check"])[0])
-    if not q.collection_exists(cfg.qdrant_collection):
-        q.create_collection(cfg.qdrant_collection, vectors_config=models.VectorParams(size=dimension, distance=models.Distance.COSINE))
-    info = q.get_collection(cfg.qdrant_collection)
+    qdrant = client()
+    if not qdrant.collection_exists(cfg.qdrant_collection):
+        qdrant.create_collection(
+            collection_name=cfg.qdrant_collection,
+            vectors_config=models.VectorParams(
+                size=EMBEDDING_DIMENSIONS,
+                distance=models.Distance.COSINE,
+            ),
+        )
+
+    info = qdrant.get_collection(cfg.qdrant_collection)
     vectors = info.config.params.vectors
     if isinstance(vectors, dict):
         if "" not in vectors:
-            raise RuntimeError(f"Qdrant collection '{cfg.qdrant_collection}' must use one unnamed dense vector.")
+            raise CollectionConfigurationError(
+                f"Qdrant collection '{cfg.qdrant_collection}' uses named vectors; "
+                "arjiRAG requires one unnamed dense vector. Existing data was not changed."
+            )
         vectors = vectors[""]
-    if vectors.size != dimension:
-        raise RuntimeError(f"Qdrant collection '{cfg.qdrant_collection}' has vector size {vectors.size}; configured embedding model requires {dimension}. Choose a new collection or reindex its documents.")
+    if vectors.size != EMBEDDING_DIMENSIONS:
+        raise CollectionConfigurationError(
+            f"Qdrant collection '{cfg.qdrant_collection}' has vector size {vectors.size}; "
+            f"the configured inference model requires {EMBEDDING_DIMENSIONS}. "
+            "The collection was not changed. Use a compatible collection or perform "
+            "an explicit migration after backing up its data."
+        )
     if vectors.distance != models.Distance.COSINE:
-        raise RuntimeError(f"Qdrant collection '{cfg.qdrant_collection}' must use cosine distance; found {vectors.distance}.")
-    # Qdrant Cloud strict mode requires indexes before payload fields can be filtered.
-    if cfg.qdrant_url.lower() != "local":
-        payload_schema = info.payload_schema or {}
-        for field in ("user_id", "knowledge_base_id", "document_id"):
-            if field not in payload_schema:
-                q.create_payload_index(
-                    collection_name=cfg.qdrant_collection,
-                    field_name=field,
-                    field_schema=models.PayloadSchemaType.KEYWORD,
-                    wait=True,
-                )
+        raise CollectionConfigurationError(
+            f"Qdrant collection '{cfg.qdrant_collection}' must use cosine distance; "
+            f"it currently uses {vectors.distance}. The collection was not changed."
+        )
+
+    # Existing tenant filters are retained; create only missing indexes.
+    payload_schema = info.payload_schema or {}
+    for field in ("user_id", "knowledge_base_id", "document_id"):
+        if field not in payload_schema:
+            qdrant.create_payload_index(
+                collection_name=cfg.qdrant_collection,
+                field_name=field,
+                field_schema=models.PayloadSchemaType.KEYWORD,
+                wait=True,
+            )
 
 
-def upsert_chunks(metadata: list[dict], texts: list[str]) -> None:
+def _document(text: str) -> models.Document:
+    return models.Document(text=text, model=EMBEDDING_MODEL)
+
+
+def upsert_chunk_records(records: Iterable[tuple[dict, str]]) -> int:
     ensure_collection()
     cfg = get_settings()
-    def points():
-        batch_size = 64
-        for start in range(0, len(texts), batch_size):
-            end = start + batch_size
-            vectors = embed(texts[start:end])
-            for meta, vector, text in zip(metadata[start:end], vectors, texts[start:end]):
-                yield models.PointStruct(id=str(uuid4()), vector=vector, payload={**meta, "text": text})
+    count = 0
 
-    # Upload bounded batches with retries instead of one large request, which
-    # could exceed Qdrant Cloud's write deadline on longer documents.
-    client().upload_points(
-        collection_name=cfg.qdrant_collection,
-        points=points(),
-        batch_size=64,
-        # Avoid multiprocessing here: this is already run in FastAPI's worker
-        # thread, and a streaming generator is intentionally kept in this process.
-        parallel=1,
-        max_retries=3,
-        wait=True,
-    )
+    def points():
+        nonlocal count
+        for meta, text in records:
+            count += 1
+            yield models.PointStruct(
+                id=str(uuid4()),
+                vector=_document(text),
+                payload={**meta, "text": text},
+            )
+
+    try:
+        client().upload_points(
+            collection_name=cfg.qdrant_collection,
+            points=points(),
+            batch_size=64,
+            parallel=1,
+            max_retries=3,
+            wait=True,
+        )
+    except Exception as exc:
+        raise _inference_error(exc) from None
+    return count
+
+
+def upsert_chunks(metadata: Iterable[dict], texts: Iterable[str]) -> int:
+    # zip preserves the historical API while keeping both inputs lazy.
+    return upsert_chunk_records(zip(metadata, texts))
 
 
 def search(query: str, user_id: str, knowledge_base_id: str, limit: int) -> list[dict]:
-    ensure_collection()
+    try:
+        ensure_collection()
+    except CollectionConfigurationError as exc:
+        raise exc
+    except RuntimeError as exc:
+        # RuntimeError messages from our own config validation are safe; do not
+        # surface provider exceptions, endpoints, or request headers.
+        if str(exc).startswith("Set QDRANT_"):
+            raise HTTPException(503, str(exc)) from None
+        raise HTTPException(503, "Qdrant Cloud could not verify the collection. Check QDRANT_URL, QDRANT_API_KEY, and network access.") from None
+    except Exception:
+        raise HTTPException(503, "Qdrant Cloud could not verify the collection. Check QDRANT_URL, QDRANT_API_KEY, and network access.") from None
     cfg = get_settings()
-    response = client().query_points(collection_name=cfg.qdrant_collection, query=embed([query])[0], query_filter=models.Filter(must=[models.FieldCondition(key="user_id", match=models.MatchValue(value=user_id)), models.FieldCondition(key="knowledge_base_id", match=models.MatchValue(value=knowledge_base_id))]), limit=limit, with_payload=True)
-    return [{**(p.payload or {}), "score": p.score} for p in response.points]
+    try:
+        response = client().query_points(
+            collection_name=cfg.qdrant_collection,
+            query=_document(query),
+            query_filter=models.Filter(
+                must=[
+                    models.FieldCondition(key="user_id", match=models.MatchValue(value=user_id)),
+                    models.FieldCondition(
+                        key="knowledge_base_id",
+                        match=models.MatchValue(value=knowledge_base_id),
+                    ),
+                ]
+            ),
+            limit=limit,
+            with_payload=True,
+        )
+    except Exception as exc:
+        raise _inference_error(exc) from None
+    return [{**(point.payload or {}), "score": point.score} for point in response.points]
 
 
 def delete_document(document_id: str, user_id: str) -> None:
     cfg = get_settings()
-    if client().collection_exists(cfg.qdrant_collection):
-        client().delete(collection_name=cfg.qdrant_collection, points_selector=models.Filter(must=[models.FieldCondition(key="document_id", match=models.MatchValue(value=document_id)), models.FieldCondition(key="user_id", match=models.MatchValue(value=user_id))]), wait=True)
+    qdrant = client()
+    try:
+        if qdrant.collection_exists(cfg.qdrant_collection):
+            qdrant.delete(
+                collection_name=cfg.qdrant_collection,
+                points_selector=models.Filter(
+                    must=[
+                        models.FieldCondition(
+                            key="document_id", match=models.MatchValue(value=document_id)
+                        ),
+                        models.FieldCondition(key="user_id", match=models.MatchValue(value=user_id)),
+                    ]
+                ),
+                wait=True,
+            )
+    except Exception:
+        raise QdrantOperationError("Qdrant Cloud could not delete the document's vectors. Check cluster access and try again.") from None

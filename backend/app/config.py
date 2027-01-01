@@ -9,11 +9,10 @@ class Settings(BaseSettings):
     supabase_url: str = ""
     supabase_publishable_key: str = Field(default="", validation_alias=AliasChoices("SUPABASE_PUBLISHABLE_KEY", "SUPABASE_ANON_KEY"))
     supabase_secret_key: str = Field(default="", validation_alias=AliasChoices("SUPABASE_SECRET_KEY", "SUPABASE_SERVICE_ROLE_KEY"))
-    qdrant_url: str = "local"
-    qdrant_local_path: str = "./data/qdrant"
+    qdrant_url: str = ""
     qdrant_api_key: str | None = None
     qdrant_collection: str = "arjirag_chunks"
-    embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    supabase_storage_bucket: str = "arjirag-documents"
     groq_api_key: str | None = None
     groq_model: str = "openai/gpt-oss-20b"
     chunk_size: int = 900
@@ -21,7 +20,6 @@ class Settings(BaseSettings):
     max_upload_mb: int = 15
     retrieval_limit: int = 6
     relevance_threshold: float = 0.28
-    upload_dir: str = "./data/uploads"
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @model_validator(mode="after")

@@ -1,7 +1,7 @@
 from fastapi import HTTPException
 from groq import Groq
 from .config import get_settings
-from .vectors import search
+from .vectors import CloudInferenceUnavailable, search
 
 ABSTAIN = "I couldn't find sufficient information in the provided documents to answer this question."
 ABSTAIN_UR = "فراہم کردہ دستاویزات میں اس سوال کا جواب دینے کے لیے کافی معلومات نہیں ملیں۔"
@@ -16,7 +16,10 @@ Use a clear, well-structured response: give the direct answer first, then use sh
 
 def answer(message: str, user_id: str, knowledge_base_id: str, assistant: dict, has_documents: bool = True) -> dict:
     cfg = get_settings()
-    matches = search(message, user_id, knowledge_base_id, cfg.retrieval_limit) if has_documents else []
+    try:
+        matches = search(message, user_id, knowledge_base_id, cfg.retrieval_limit) if has_documents else []
+    except CloudInferenceUnavailable as exc:
+        raise HTTPException(503, str(exc)) from None
     evidence = [m for m in matches if m.get("score", 0) >= cfg.relevance_threshold]
     if has_documents and not evidence:
         answer_text = ABSTAIN_UR if assistant.get("language", "English").lower().startswith("urdu") else ABSTAIN

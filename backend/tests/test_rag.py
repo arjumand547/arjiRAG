@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from fastapi import HTTPException
 import pytest
 from app import rag
+from app.vectors import CloudInferenceUnavailable
 
 
 def test_abstains_when_retrieval_has_no_evidence(monkeypatch):
@@ -27,3 +28,14 @@ def test_relevance_threshold_abstains(monkeypatch):
     monkeypatch.setattr(rag, "search", lambda *args, **kwargs: [{"score": .01, "filename": "guide.pdf", "text": "unrelated"}])
     result = rag.answer("What is the policy?", "user-a", "kb-a", {})
     assert result["answer"] == rag.ABSTAIN
+
+
+def test_retrieval_reports_actionable_cloud_inference_error(monkeypatch):
+    def unavailable(*_args, **_kwargs):
+        raise CloudInferenceUnavailable("Enable Qdrant Cloud Inference for this cluster.")
+
+    monkeypatch.setattr(rag, "search", unavailable)
+    with pytest.raises(HTTPException) as error:
+        rag.answer("What does it say?", "user-a", "kb-a", {}, has_documents=True)
+    assert error.value.status_code == 503
+    assert "Enable Qdrant Cloud Inference" in error.value.detail

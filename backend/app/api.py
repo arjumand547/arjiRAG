@@ -1,4 +1,4 @@
-import hashlib
+import io
 import logging
 import secrets
 import uuid
@@ -7,12 +7,14 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from .config import get_settings
-from .ingestion import clean_filename, content_hash, extract_text, chunk_pages
+from .ingestion import clean_filename, iter_extract_pages, iter_chunks, measure_content
 from .rag import answer
 from .rate_limit import public_chat_limit, signup_limit
 from .schemas import AssistantUpdate, ChatRequest, KnowledgeBaseCreate, ShareUpdate, SignupRequest, TextUpload
 from .security import admin_client, current_user, owned_row
-from .vectors import delete_document, upsert_chunks
+from .storage import document_object_path, download_original, remove_original, upload_original
+from .vectors import CloudInferenceUnavailable, CollectionConfigurationError
+from .vectors import delete_document, upsert_chunk_records
 
 router = APIRouter(prefix="/api")
 logger = logging.getLogger(__name__)
@@ -77,45 +79,73 @@ def signup(payload: SignupRequest, request: Request):
     return {"created": True}
 
 
-def add_content(uid: str, kb: dict, filename: str, raw: bytes, source_type: str) -> dict:
+def add_content(uid: str, kb: dict, filename: str, raw: bytes | io.BufferedIOBase, source_type: str) -> dict:
     cfg = get_settings()
-    if not raw:
+    try:
+        size_bytes, digest = measure_content(raw, cfg.max_upload_mb * 1024 * 1024 if source_type == "file" else None)
+    except ValueError as exc:
+        raise HTTPException(413, f"File exceeds the {cfg.max_upload_mb} MB limit.") from exc
+    if not size_bytes:
         raise HTTPException(422, "This document is empty.")
-    digest = content_hash(raw)
     db = admin_client()
-    duplicate = db.table("documents").select("id,name,status").eq("user_id", uid).eq("knowledge_base_id", kb["id"]).eq("content_hash", digest).limit(1).execute()
+    duplicate = db.table("documents").select("id,name,status,storage_path").eq("user_id", uid).eq("knowledge_base_id", kb["id"]).eq("content_hash", digest).limit(1).execute()
     if duplicate.data:
         previous = duplicate.data[0]
         if previous.get("status") != "failed":
             raise HTTPException(409, f"This content is already in your knowledge base ({previous['name']}).")
-        # A timed-out upload may leave a failed row that would otherwise block
-        # re-uploading the same file. Remove any partial vectors and that row.
+        # Clear a failed prior attempt before allowing the same content again.
         delete_document(previous["id"], uid)
+        remove_original(uid, kb["id"], previous["id"], previous.get("storage_path"))
         db.table("documents").delete().eq("id", previous["id"]).eq("user_id", uid).execute()
-        Path(cfg.upload_dir, uid, previous["id"]).unlink(missing_ok=True)
-    pages = extract_text(filename, raw) if source_type == "file" else [{"page_number": None, "text": raw.decode("utf-8")}]
-    chunks = chunk_pages(pages, cfg.chunk_size, cfg.chunk_overlap)
-    if not chunks:
-        raise HTTPException(422, "No readable text was found.")
-    doc_id = str(uuid.uuid4())
-    doc = db.table("documents").insert({"id": doc_id, "user_id": uid, "knowledge_base_id": kb["id"], "name": filename, "size_bytes": len(raw), "content_hash": digest, "status": "processing", "source_type": source_type}).execute().data[0]
+    pages = iter_extract_pages(filename, raw) if source_type == "file" else iter([{"page_number": None, "text": raw.decode("utf-8")}])
+    chunks = iter_chunks(pages, cfg.chunk_size, cfg.chunk_overlap)
     try:
-        # Keep the original before the remote vector write so a failed upload
-        # can be retried without asking the user to find and select it again.
-        original_path = Path(cfg.upload_dir, uid, doc_id)
-        original_path.parent.mkdir(parents=True, exist_ok=True)
-        original_path.write_bytes(raw)
-        metadata = [{"user_id": uid, "knowledge_base_id": kb["id"], "document_id": doc_id, "filename": filename, "page_number": c["page_number"], "chunk_index": c["chunk_index"]} for c in chunks]
-        upsert_chunks(metadata, [c["text"] for c in chunks])
-        db.table("documents").update({"status": "ready", "chunk_count": len(chunks), "error_message": None}).eq("id", doc_id).eq("user_id", uid).execute()
-        return {**doc, "status": "ready", "chunk_count": len(chunks)}
+        first_chunk = next(chunks)
+    except StopIteration:
+        raise HTTPException(422, "No readable text was found.") from None
+    doc_id = str(uuid.uuid4())
+
+    def records():
+        from itertools import chain
+        for chunk in chain((first_chunk,), chunks):
+            yield ({"user_id": uid, "knowledge_base_id": kb["id"], "document_id": doc_id, "filename": filename, "page_number": chunk["page_number"], "chunk_index": chunk["chunk_index"]}, chunk["text"])
+
+    object_path = document_object_path(uid, kb["id"], doc_id)
+    doc = db.table("documents").insert({"id": doc_id, "user_id": uid, "knowledge_base_id": kb["id"], "name": filename, "size_bytes": size_bytes, "content_hash": digest, "status": "processing", "source_type": source_type, "storage_path": object_path}).execute().data[0]
+    storage_attempted = False
+    storage_cleaned = False
+    try:
+        content_type = {".pdf": "application/pdf", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".txt": "text/plain"}.get(Path(filename).suffix.lower(), "text/plain")
+        source = raw if hasattr(raw, "read") else io.BytesIO(raw)
+        storage_attempted = True
+        upload_original(uid, kb["id"], doc_id, object_path, source, content_type)
+        chunk_count = upsert_chunk_records(records())
+        db.table("documents").update({"status": "ready", "chunk_count": chunk_count, "error_message": None}).eq("id", doc_id).eq("user_id", uid).execute()
+        return {key: value for key, value in doc.items() if key != "storage_path"} | {"status": "ready", "chunk_count": chunk_count}
     except Exception as exc:
+        for stream in (pages, chunks):
+            close = getattr(stream, "close", None)
+            if close:
+                close()
         try:
             delete_document(doc_id, uid)
         except Exception:
             pass
-        db.table("documents").update({"status": "failed", "error_message": str(exc)[:500]}).eq("id", doc_id).eq("user_id", uid).execute()
-        raise HTTPException(502, f"Document processing failed: {exc}") from exc
+        if storage_attempted:
+            try:
+                remove_original(uid, kb["id"], doc_id, object_path)
+                storage_cleaned = True
+            except Exception:
+                # Keep the registered path so a later retry/delete can clean a
+                # possibly completed remote upload after a network timeout.
+                pass
+        try:
+            db.table("documents").update({"status": "failed", "error_message": "Document processing failed.", "storage_path": None if storage_cleaned else object_path if storage_attempted else None}).eq("id", doc_id).eq("user_id", uid).execute()
+        except Exception:
+            pass
+        if isinstance(exc, (CloudInferenceUnavailable, CollectionConfigurationError)):
+            raise HTTPException(502, str(exc)) from None
+        raise HTTPException(502, "Document processing failed. Please retry the upload.") from None
 
 
 @router.get("/me")
@@ -170,13 +200,19 @@ async def upload(file: UploadFile = File(...), user: dict = Depends(current_user
     ext = Path(name).suffix.lower()
     if ext not in {".pdf", ".docx", ".txt"}:
         raise HTTPException(415, "Upload a PDF, DOCX, or TXT file.")
-    raw = await file.read(cfg.max_upload_mb * 1024 * 1024 + 1)
-    if len(raw) > cfg.max_upload_mb * 1024 * 1024:
+    size = file.size
+    if size is None:
+        try:
+            size, _ = measure_content(file.file, cfg.max_upload_mb * 1024 * 1024)
+        except ValueError as exc:
+            raise HTTPException(413, f"File exceeds the {cfg.max_upload_mb} MB limit.") from exc
+    if size > cfg.max_upload_mb * 1024 * 1024:
         raise HTTPException(413, f"File exceeds the {cfg.max_upload_mb} MB limit.")
     # Text extraction, model inference, and Qdrant writes are blocking work.
     # Run them off the event loop so other users and API requests stay responsive.
     kb = await run_in_threadpool(user_kb, user["id"])
-    return await run_in_threadpool(add_content, user["id"], kb, name, raw, "file")
+    await file.seek(0)
+    return await run_in_threadpool(add_content, user["id"], kb, name, file.file, "file")
 
 
 @router.post("/documents/text")
@@ -188,8 +224,7 @@ def upload_text(payload: TextUpload, user: dict = Depends(current_user)):
 def remove_document(document_id: str, user: dict = Depends(current_user)):
     doc = owned_row("documents", document_id, user["id"])
     delete_document(document_id, user["id"])
-    path = Path(get_settings().upload_dir, user["id"], document_id)
-    path.unlink(missing_ok=True)
+    remove_original(user["id"], doc["knowledge_base_id"], document_id, doc.get("storage_path"))
     admin_client().table("documents").delete().eq("id", document_id).eq("user_id", user["id"]).execute()
     return {"ok": True}
 
@@ -201,13 +236,19 @@ async def replace_document(document_id: str, file: UploadFile = File(...), user:
     name = clean_filename(file.filename or "upload.txt")
     if Path(name).suffix.lower() not in {".pdf", ".docx", ".txt"}:
         raise HTTPException(415, "Upload a PDF, DOCX, or TXT file.")
-    raw = await file.read(cfg.max_upload_mb * 1024 * 1024 + 1)
-    if len(raw) > cfg.max_upload_mb * 1024 * 1024:
+    size = file.size
+    if size is None:
+        try:
+            size, _ = measure_content(file.file, cfg.max_upload_mb * 1024 * 1024)
+        except ValueError as exc:
+            raise HTTPException(413, f"File exceeds the {cfg.max_upload_mb} MB limit.") from exc
+    if size > cfg.max_upload_mb * 1024 * 1024:
         raise HTTPException(413, f"File exceeds the {cfg.max_upload_mb} MB limit.")
     # Index the replacement fully before removing the old version.
-    replacement = await run_in_threadpool(add_content, user["id"], {"id": old["knowledge_base_id"]}, name, raw, "file")
+    await file.seek(0)
+    replacement = await run_in_threadpool(add_content, user["id"], {"id": old["knowledge_base_id"]}, name, file.file, "file")
     delete_document(document_id, user["id"])
-    Path(cfg.upload_dir, user["id"], document_id).unlink(missing_ok=True)
+    remove_original(user["id"], old["knowledge_base_id"], document_id, old.get("storage_path"))
     admin_client().table("documents").delete().eq("id", document_id).eq("user_id", user["id"]).execute()
     return replacement
 
@@ -215,21 +256,42 @@ async def replace_document(document_id: str, file: UploadFile = File(...), user:
 @router.post("/documents/{document_id}/retry")
 def retry_document(document_id: str, user: dict = Depends(current_user)):
     doc = owned_row("documents", document_id, user["id"])
-    path = Path(get_settings().upload_dir, user["id"], document_id)
-    if not path.exists():
-        raise HTTPException(404, "The original file is no longer available. Upload it again.")
+    object_path = doc.get("storage_path")
+    if not object_path:
+        raise HTTPException(404, "The original file is not in Supabase Storage. Upload it again to retry processing.")
+    try:
+        raw = download_original(user["id"], doc["knowledge_base_id"], document_id, object_path)
+    except Exception:
+        raise HTTPException(404, "The original file is unavailable in Supabase Storage. Upload it again to retry processing.") from None
+    if len(raw) > get_settings().max_upload_mb * 1024 * 1024:
+        raise HTTPException(413, "The stored original exceeds the current upload limit.")
     db = admin_client()
     db.table("documents").update({"status": "processing", "error_message": None}).eq("id", document_id).eq("user_id", user["id"]).execute()
     try:
-        pages = extract_text(doc["name"], path.read_bytes())
-        chunks = chunk_pages(pages, get_settings().chunk_size, get_settings().chunk_overlap)
+        pages = iter_extract_pages(doc["name"], raw)
+        chunks = iter_chunks(pages, get_settings().chunk_size, get_settings().chunk_overlap)
+        first_chunk = next(chunks, None)
+        if first_chunk is None:
+            raise HTTPException(422, "No readable text was found in the stored original.")
+
+        def records():
+            from itertools import chain
+            for chunk in chain((first_chunk,), chunks):
+                yield ({"user_id": user["id"], "knowledge_base_id": doc["knowledge_base_id"], "document_id": document_id, "filename": doc["name"], "page_number": chunk["page_number"], "chunk_index": chunk["chunk_index"]}, chunk["text"])
+
         delete_document(document_id, user["id"])
-        upsert_chunks([{"user_id": user["id"], "knowledge_base_id": doc["knowledge_base_id"], "document_id": document_id, "filename": doc["name"], "page_number": c["page_number"], "chunk_index": c["chunk_index"]} for c in chunks], [c["text"] for c in chunks])
+        chunk_count = upsert_chunk_records(records())
     except Exception as exc:
-        db.table("documents").update({"status": "failed", "error_message": str(exc)[:500]}).eq("id", document_id).eq("user_id", user["id"]).execute()
-        raise HTTPException(502, f"Retry processing failed: {exc}") from exc
-    db.table("documents").update({"status": "ready", "chunk_count": len(chunks)}).eq("id", document_id).eq("user_id", user["id"]).execute()
-    return {"ok": True, "chunk_count": len(chunks)}
+        for stream in (locals().get("pages"), locals().get("chunks")):
+            close = getattr(stream, "close", None)
+            if close:
+                close()
+        db.table("documents").update({"status": "failed", "error_message": "Document retry failed."}).eq("id", document_id).eq("user_id", user["id"]).execute()
+        if isinstance(exc, (CloudInferenceUnavailable, CollectionConfigurationError)):
+            raise HTTPException(502, str(exc)) from None
+        raise HTTPException(502, "Document retry failed. Please try again.") from None
+    db.table("documents").update({"status": "ready", "chunk_count": chunk_count}).eq("id", document_id).eq("user_id", user["id"]).execute()
+    return {"ok": True, "chunk_count": chunk_count}
 
 
 @router.put("/assistant")

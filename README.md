@@ -38,6 +38,22 @@ Frontend uses `VITE_API_URL` (defaults to `http://localhost:8000`), `VITE_SUPABA
 
 ## Deploying
 
+### Deploy the frontend to Vercel
+
+The Vite frontend is ready to deploy as a Vercel static site. From Vercel, import this GitHub repository and set **Root Directory** to `frontend`. Leave the framework preset as **Vite**; Vercel should use `npm run build` and `dist` as the output directory. The `frontend/vercel.json` rewrite lets client-side routes (including `/chat/...`) load when opened directly or refreshed.
+
+In the Vercel project's **Settings → Environment Variables**, add these values for **Production** (and Preview too if you plan to test preview deployments):
+
+| Name | Value |
+| --- | --- |
+| `VITE_API_URL` | The public HTTPS base URL of the FastAPI backend, with no trailing slash, for example `https://your-api.example.com` |
+| `VITE_SUPABASE_URL` | Your Supabase project URL |
+| `VITE_SUPABASE_PUBLISHABLE_KEY` | Your Supabase `sb_publishable_...` key (the legacy anon key also works if named `VITE_SUPABASE_ANON_KEY`) |
+
+Only the Supabase publishable/anon key belongs in the frontend. Never add the Supabase secret/service-role key, Groq key, or Qdrant API key to Vercel frontend variables. Vite embeds `VITE_` values into browser code, so they are visible to visitors. After adding or changing variables, redeploy so the frontend is rebuilt with the new values.
+
+Vercel hosts only the frontend; it does not start the FastAPI backend. Deploy the backend separately, then set its `CORS_ORIGINS` to the exact Vercel site origin (for example `https://arjirag.vercel.app`, without a path or trailing slash). Also add the deployed frontend URL to Supabase Auth's Site URL and allowed redirect URLs. The frontend's API URL must point to the separately deployed backend over HTTPS.
+
 For a no-recurring-cost starter deployment, put the static frontend on Cloudflare Pages and run FastAPI plus embedded local Qdrant on a computer you control that stays online. Qdrant data needs persistent disk. Supabase Free can pause an inactive project, while Qdrant Cloud currently asks for a credit card even for its free cluster, so this app does not depend on it.
 
 To publish the frontend without a Git repository, set production values in `frontend/.env.local`, run `npm run build` from `frontend`, then use Cloudflare Pages **Direct Upload** to upload `frontend/dist`. Cloudflare assigns a `*.pages.dev` address, so you do not need to buy a domain for the frontend. The backend still needs a public HTTPS URL. A Cloudflare Quick Tunnel can provide a temporary `trycloudflare.com` URL for demos, but it changes/stops with the tunnel and is not production hosting. A stable named Cloudflare Tunnel requires a domain; without buying a domain or finding a genuinely free stable backend host, public sharing will not have a permanent endpoint. Your computer must stay online while serving FastAPI and Qdrant. Cloudflare Pages has free-plan limits; confirm current terms before launch.

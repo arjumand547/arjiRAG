@@ -1,5 +1,6 @@
-const API = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+const API = (import.meta.env.VITE_API_URL || (import.meta.env.DEV ? 'http://localhost:8000' : '')).replace(/\/$/, '')
 export async function request(path, session, options = {}) {
+  if (!API) throw new Error('The backend URL is not configured. Set VITE_API_URL in the Vercel project settings and redeploy.')
   const headers = { ...(options.headers || {}) }
   if (!(options.body instanceof FormData)) headers['Content-Type'] = 'application/json'
   if (session?.access_token) headers.Authorization = `Bearer ${session.access_token}`
